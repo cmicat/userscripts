@@ -1,0 +1,388 @@
+// ==UserScript==
+// @name         Permanently Mark Visited Links
+// @version      0.1.0
+// @description  Permanently mark visited links, bypassing browser history retention limit. This is done by storing the hash of visited URLs in userscript manager's storage. This extension is compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
+// @author       cmicat
+// @license      MIT
+// @match        *://*/*
+// @require      https://cdnjs.cloudflare.com/ajax/libs/murmurhash3js/3.0.1/murmurhash3js.min.js
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @run-at       document-start
+// ==/UserScript==
+
+(async function () {
+    'use strict';
+
+    // Modified from: https://greasyfork.org/en/scripts/596248-universal-visited-link-sync-highlighter
+
+    /*
+     * Performance & Storage Architecture Notes:
+     *
+     * 1. Native Async Storage (GM.getValue / GM.setValue):
+     *    - Avoids legacy synchronous GM_* preloading emulation, preventing the extension
+     *      from loading the entire database into every tab's memory before script startup.
+     *
+     * 2. Base-Domain Partitioning:
+     *    - Isolates storage keys per base domain (e.g., "example.com", "example.com.cn"),
+     *      so each tab only reads, holds in RAM, and writes data for its own website.
+     *
+     * 3. Two-Tier Chunked Storage (100 KiB Cap per Chunk):
+     *    - Splits each domain's history into immutable archived chunks and one active chunk.
+     *    - Archived chunks are loaded once in parallel on initial page load and cached in
+     *      memory; only the active chunk (<= 100 KiB) is synced and rewritten on writes or
+     *      tab focus changes.
+     *
+     * 4. Synchronous 128-Bit MurmurHash3 + Packed Base64 Encoding:
+     *    - Hashes URLs synchronously via MurmurHash3 (working identically on http:// and
+     *      https:// without Web Crypto async/Secure-Context overhead).
+     *    - Packs each 16-byte hash into a fixed 22-character unpadded Base64 string and
+     *      concatenates entries without JSON delimiters, fitting 4,654 URLs per 100 KiB chunk.
+     *
+     * 5. O(1) In-Memory Lookups & Targeted DOM Observation:
+     *    - Uses JavaScript Sets for O(1) visited-link checks.
+     *    - Debounces MutationObserver callbacks (200 ms) and scans only newly added DOM nodes
+     *      rather than re-querying the entire document or running polling timers.
+     */
+
+    const HASH_LEN = 22;          // 128-bit (16 bytes) encoded as unpadded Base64 = 22 chars
+    const MAX_CHUNK_ITEMS = 4654; // 4654 * 22 bytes = 102,388 bytes (~100 KiB)
+
+    const TWO_PART_TLDS = new Set([
+        'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+        'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk',
+        'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp',
+        'com.au', 'net.au', 'org.au', 'edu.au',
+        'com.hk', 'org.hk', 'edu.hk', 'gov.hk',
+        'com.tw', 'org.tw', 'edu.tw', 'gov.tw',
+        'co.kr', 'or.kr', 'go.kr', 'ac.kr',
+        'com.br', 'org.br', 'com.sg', 'com.my', 'co.nz', 'co.in'
+    ]);
+
+    const baseDomain = getBaseDomain(window.location.hostname);
+    const metaKey = `v_${baseDomain}_meta`;
+
+    let archivedSet = new Set(); // Stores 22-char Base64 hashes
+    let activeSet = new Set();   // Stores 22-char Base64 hashes
+    let activeChunkIndex = 0;
+
+    function getChunkKey(idx) {
+        return `v_${baseDomain}_chunk_${idx}`;
+    }
+
+    function getBaseDomain(hostname) {
+        if (!hostname) return '';
+        const host = hostname.toLowerCase();
+
+        const parts = host.split('.');
+        if (parts.length <= 2) return host;
+
+        const lastTwo = parts.slice(-2).join('.');
+        if (TWO_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+            return parts.slice(-3).join('.');
+        }
+        return lastTwo;
+    }
+
+    // Normalize URL
+    function cleanSameDomainUrl(url) {
+        if (!url) return '';
+        try {
+            const u = new URL(url, document.baseURI);
+            if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+            return (u.origin + u.pathname).replace(/\/$/, '') + u.search;
+        } catch (e) {
+            console.log("cleanSameDomainUrl failed for url: ", url, e);
+            return '';
+        }
+    }
+
+    // Convert 32-char hex MurmurHash3 output (16 bytes) into 22-char unpadded Base64
+    function hex128ToBase64(hex) {
+        let binary = '';
+        for (let i = 0; i < 32; i += 2) {
+            binary += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+        }
+        return btoa(binary).slice(0, HASH_LEN);
+    }
+
+    // Synchronously compute 22-char Base64 MurmurHash3 for a same-domain URL
+    function getUrlHash(url) {
+        const cleaned = cleanSameDomainUrl(url);
+        if (!cleaned) return '';
+        const hex = murmurHash3.x86.hash128(cleaned);
+        return hex128ToBase64(hex);
+    }
+
+    function isHashVisited(hash) {
+        return hash !== '' && (activeSet.has(hash) || archivedSet.has(hash));
+    }
+
+    // Unpack concatenated 22-char Base64 string into a target Set
+    function unpackHashes(packedStr, targetSet) {
+        if (!packedStr || typeof packedStr !== 'string') return;
+        for (let i = 0; i + HASH_LEN <= packedStr.length; i += HASH_LEN) {
+            targetSet.add(packedStr.slice(i, i + HASH_LEN));
+        }
+    }
+
+    // Pack Set of 22-char Base64 hashes into a single concatenated string
+    function packHashes(set) {
+        return [...set].join('');
+    }
+
+    // Load older chunks ONCE on initial page load
+    async function initStorage() {
+        try {
+            const metaRaw = await GM.getValue(metaKey, '{"activeIndex":0}');
+            const meta = JSON.parse(metaRaw);
+            activeChunkIndex = meta.activeIndex || 0;
+
+            const olderPromises = [];
+            for (let i = 0; i < activeChunkIndex; i++) {
+                olderPromises.push(GM.getValue(getChunkKey(i), ''));
+            }
+            const olderResults = await Promise.all(olderPromises);
+            olderResults.forEach(packed => unpackHashes(packed, archivedSet));
+
+            await syncActiveChunk();
+        } catch (e) {
+            console.log(e);
+            archivedSet = new Set();
+            activeSet = new Set();
+            activeChunkIndex = 0;
+        }
+    }
+
+    // Sync ONLY the active chunk for the current base domain
+    async function syncActiveChunk() {
+        try {
+            const metaRaw = await GM.getValue(metaKey, '{"activeIndex":0}');
+            const latestIndex = JSON.parse(metaRaw).activeIndex || 0;
+
+            if (latestIndex > activeChunkIndex) {
+                for (let i = activeChunkIndex; i < latestIndex; i++) {
+                    const packed = await GM.getValue(getChunkKey(i), '');
+                    unpackHashes(packed, archivedSet);
+                }
+                activeChunkIndex = latestIndex;
+            }
+
+            const activePacked = await GM.getValue(getChunkKey(activeChunkIndex), '');
+            const freshSet = new Set();
+            unpackHashes(activePacked, freshSet);
+            activeSet = freshSet;
+        } catch (e) {
+            console.log(e);
+        }
+    }
+
+    // Save 22-char Base64 hash; roll over to a new chunk at 4,654 items (~100 KiB)
+    async function saveUrl(url) {
+        if (!url
+            || url.startsWith('javascript:')
+            || url.startsWith('chrome:')
+            || url.startsWith('about:')) {
+            return;
+        }
+
+        const hash = getUrlHash(url);
+        if (!hash || isHashVisited(hash)) return;
+
+        await syncActiveChunk();
+        if (isHashVisited(hash)) return;
+
+        if (activeSet.size >= MAX_CHUNK_ITEMS) {
+            activeSet.forEach(h => archivedSet.add(h));
+            activeChunkIndex += 1;
+            activeSet = new Set([hash]);
+            await GM.setValue(metaKey, JSON.stringify({activeIndex: activeChunkIndex}));
+        } else {
+            activeSet.add(hash);
+        }
+
+        await GM.setValue(getChunkKey(activeChunkIndex), packHashes(activeSet));
+    }
+
+    function injectCSS() {
+        if (document.getElementById('universal-visited-style')) return;
+        const style = document.createElement('style');
+        style.id = 'universal-visited-style';
+        style.textContent = `
+            a.custom-visited,
+            a.custom-visited * {
+                color: #808080 !important;
+                opacity: 1 !important;
+            }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function markVisitedLinks(root = document) {
+        if (!root || !root.querySelectorAll) return;
+
+        if (root.matches && root.matches('a[href]:not(.custom-visited)')) {
+            const hash = getUrlHash(root.href);
+            if (isHashVisited(hash)) root.classList.add('custom-visited');
+        }
+
+        const unvisitedLinks = root.querySelectorAll('a[href]:not(.custom-visited)');
+        for (let i = 0; i < unvisitedLinks.length; i++) {
+            const a = unvisitedLinks[i];
+            const hash = getUrlHash(a.href);
+            if (isHashVisited(hash)) {
+                a.classList.add('custom-visited');
+            }
+        }
+    }
+
+    function listenToPointerEvents() {
+        async function handleLinkInteraction(e) {
+            const link = e.target.closest('a[href]');
+
+            if (link) {
+                await saveUrl(link.href);
+                markVisitedLinks(link);
+            }
+        }
+
+        async function handleLeftMouseClick(e) {
+            await handleLinkInteraction(e);
+        }
+
+        async function handleMiddleMouseClick(e) {
+            if (e.button !== 1) {
+                return;
+            }
+
+            await handleLinkInteraction(e);
+        }
+
+        // Desktop / Mouse / Left click
+        // Mobile / Touch / One-finger tap: Open link in foreground tab
+        // iOS Safari / Touch / Two-finger tap: Open link in background tab
+        window.addEventListener('click', handleLeftMouseClick, true);
+
+        // Desktop / Mouse / Middle click
+        // "auxclick" eventType does not send event on Windows Chrome.
+        window.addEventListener('mouseup', handleMiddleMouseClick, true);
+
+        /*
+         * Right click can be tracked by 'contextmenu', but it is not possible to track whether
+         * the user opens the link by clicking the button in the context menu or not.
+         * Therefore, we cannot track links opened by right mouse clicks in this webpage directly.
+         *
+         * Similarly, for iOS Safari, "Long-press / Open in Background" is also not supported directly.
+         *
+         * The above is indirectly supported by this combination:
+         * 1. The new tab calls `saveUrl(window.location.href)` upon document load.
+         * 2. When switching tabs/windows, the visited link status will be resynced.
+         *   See `listenToTabAndWindowEvents()`.
+         */
+    }
+
+    // Listen Single-Page App (SPA) route changes
+    function listenToSinglePageAppRouteChangeEvents() {
+        async function onUrlChange() {
+            await saveUrl(window.location.href);
+            markVisitedLinks();
+        }
+
+        const origPushState = history.pushState;
+        history.pushState = async function (...args) {
+            origPushState.apply(this, args);
+            await onUrlChange();
+        };
+
+        const origReplaceState = history.replaceState;
+        history.replaceState = async function (...args) {
+            origReplaceState.apply(this, args);
+            await onUrlChange();
+        };
+
+        window.addEventListener('popstate', onUrlChange);
+    }
+
+    function listenToTabAndWindowEvents() {
+        async function syncAndMark() {
+            await syncActiveChunk();
+            injectCSS();
+            markVisitedLinks();
+        }
+
+        window.addEventListener('focus', syncAndMark);
+        window.addEventListener('pageshow', syncAndMark);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+                syncAndMark();
+            }
+        });
+    }
+
+    function registerMutationObserver() {
+        // Debounced MutationObserver scanning ONLY newly added nodes
+        let pendingNodes = new Set();
+        let debounceTimer = null;
+
+        function processPendingNodes() {
+            debounceTimer = null;
+            pendingNodes.forEach(node => {
+                if (node.isConnected) {
+                    markVisitedLinks(node);
+                }
+            });
+            pendingNodes.clear();
+        }
+
+        function initObserver() {
+            injectCSS();
+            markVisitedLinks();
+
+            if (document.body) {
+                const observer = new MutationObserver(mutations => {
+                    for (let i = 0; i < mutations.length; i++) {
+                        const added = mutations[i].addedNodes;
+                        for (let j = 0; j < added.length; j++) {
+                            if (added[j].nodeType === Node.ELEMENT_NODE) {
+                                pendingNodes.add(added[j]);
+                            }
+                        }
+                    }
+
+                    if (pendingNodes.size > 0 && !debounceTimer) {
+                        // Use 200ms delay to aggregate multiple updates in one operation.
+                        debounceTimer = setTimeout(processPendingNodes, 200);
+                    }
+                });
+
+                observer.observe(document.body, {childList: true, subtree: true});
+            }
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', initObserver);
+        } else {
+            initObserver();
+        }
+    }
+
+    async function main() {
+        if (!baseDomain) return;
+
+        // Initial load & save current page
+        await initStorage();
+        await saveUrl(window.location.href);
+
+        // Capture link interactions
+        listenToPointerEvents();
+        listenToSinglePageAppRouteChangeEvents();
+
+        // Sync active chunk on tab switch/focus
+        listenToTabAndWindowEvents();
+
+        // Update link status for dynamically loaded pages
+        registerMutationObserver();
+    }
+
+    await main();
+})();
