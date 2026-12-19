@@ -1,15 +1,25 @@
 // ==UserScript==
 // @name         Permanently Mark Visited Links
-// @version      0.1.0
+// @version      0.1.1
 // @description  Permanently mark visited links, bypassing browser history retention limit. This is done by storing the hash of visited URLs in userscript manager's storage. This extension is compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
 // @match        *://*/*
 // @require      https://cdnjs.cloudflare.com/ajax/libs/murmurhash3js/3.0.1/murmurhash3js.min.js
+// @require      https://cdn.jsdelivr.net/npm/tldts@7.6.9/dist/index.umd.min.js
 // @grant        GM.getValue
 // @grant        GM.setValue
 // @run-at       document-start
 // ==/UserScript==
+
+/*
+# Imported JS Libraries
+
+1. tldts
+    https://github.com/remusao/tldts
+    https://www.npmjs.com/package/tldts
+    https://www.jsdelivr.com/package/npm/tldts
+ */
 
 (async function () {
     'use strict';
@@ -48,17 +58,6 @@
     const HASH_LEN = 22;          // 128-bit (16 bytes) encoded as unpadded Base64 = 22 chars
     const MAX_CHUNK_ITEMS = 4654; // 4654 * 22 bytes = 102,388 bytes (~100 KiB)
 
-    const TWO_PART_TLDS = new Set([
-        'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
-        'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk',
-        'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp',
-        'com.au', 'net.au', 'org.au', 'edu.au',
-        'com.hk', 'org.hk', 'edu.hk', 'gov.hk',
-        'com.tw', 'org.tw', 'edu.tw', 'gov.tw',
-        'co.kr', 'or.kr', 'go.kr', 'ac.kr',
-        'com.br', 'org.br', 'com.sg', 'com.my', 'co.nz', 'co.in'
-    ]);
-
     const baseDomain = getBaseDomain(window.location.hostname);
     const metaKey = `v_${baseDomain}_meta`;
 
@@ -70,31 +69,71 @@
         return `v_${baseDomain}_chunk_${idx}`;
     }
 
+    /**
+     * Get base domain from hostname.
+     * "www.service.example.com" => "example.com"
+     *
+     * Currently, public suffixes can be 1-6 levels. This function supports all of them.
+     * See:
+     * 1. https://publicsuffix.org/learn/
+     * 2. https://tld-list.com/tlds-from-a-z
+     *
+     * Supported hostnames:
+     * 1. "localhost"
+     * 2. IP addresses: IPv4 & IPv6
+     * 3. English domain names
+     * 4. Internationalized domain names
+     */
     function getBaseDomain(hostname) {
-        if (!hostname) return '';
+        if (!hostname) {
+            return "";
+        }
+
         const host = hostname.toLowerCase();
 
-        const parts = host.split('.');
-        if (parts.length <= 2) return host;
-
-        const lastTwo = parts.slice(-2).join('.');
-        if (TWO_PART_TLDS.has(lastTwo) && parts.length >= 3) {
-            return parts.slice(-3).join('.');
+        // localhost is not a domain. result.domain will be null.
+        if (host === "localhost") {
+            return host;
         }
-        return lastTwo;
+
+        const result = tldts.parse(
+            host,
+            {
+                allowIcannDomains: true,
+                allowPrivateDomains: true,
+                extractHostname: false,
+                validateHostname: true,
+                detectIp: true,
+                detectSpecialUse: false,
+            }
+        );
+
+        // The result.domain will be null in this case.
+        if (result.isIp) {
+            return host;
+        }
+
+        // The domain is invalid.
+        if (result.domain === null) {
+            return "";
+        }
+
+        return result.domain;
     }
 
     // Normalize URL
     function cleanSameDomainUrl(url) {
-        if (!url) return '';
-        try {
-            const u = new URL(url, document.baseURI);
-            if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-            return (u.origin + u.pathname).replace(/\/$/, '') + u.search;
-        } catch (e) {
-            console.log("cleanSameDomainUrl failed for url: ", url, e);
+        if (!url) {
             return '';
         }
+
+        const u = new URL(url, document.baseURI);
+
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+            return '';
+        }
+
+        return (u.origin + u.pathname).replace(/\/$/, '') + u.search;
     }
 
     // Convert 32-char hex MurmurHash3 output (16 bytes) into 22-char unpadded Base64
@@ -133,48 +172,37 @@
 
     // Load older chunks ONCE on initial page load
     async function initStorage() {
-        try {
-            const metaRaw = await GM.getValue(metaKey, '{"activeIndex":0}');
-            const meta = JSON.parse(metaRaw);
-            activeChunkIndex = meta.activeIndex || 0;
+        const metaRaw = await GM.getValue(metaKey, '{"activeIndex":0}');
+        const meta = JSON.parse(metaRaw);
+        activeChunkIndex = meta.activeIndex || 0;
 
-            const olderPromises = [];
-            for (let i = 0; i < activeChunkIndex; i++) {
-                olderPromises.push(GM.getValue(getChunkKey(i), ''));
-            }
-            const olderResults = await Promise.all(olderPromises);
-            olderResults.forEach(packed => unpackHashes(packed, archivedSet));
-
-            await syncActiveChunk();
-        } catch (e) {
-            console.log(e);
-            archivedSet = new Set();
-            activeSet = new Set();
-            activeChunkIndex = 0;
+        const olderPromises = [];
+        for (let i = 0; i < activeChunkIndex; i++) {
+            olderPromises.push(GM.getValue(getChunkKey(i), ''));
         }
+        const olderResults = await Promise.all(olderPromises);
+        olderResults.forEach(packed => unpackHashes(packed, archivedSet));
+
+        await syncActiveChunk();
     }
 
     // Sync ONLY the active chunk for the current base domain
     async function syncActiveChunk() {
-        try {
-            const metaRaw = await GM.getValue(metaKey, '{"activeIndex":0}');
-            const latestIndex = JSON.parse(metaRaw).activeIndex || 0;
+        const metaRaw = await GM.getValue(metaKey, '{"activeIndex":0}');
+        const latestIndex = JSON.parse(metaRaw).activeIndex || 0;
 
-            if (latestIndex > activeChunkIndex) {
-                for (let i = activeChunkIndex; i < latestIndex; i++) {
-                    const packed = await GM.getValue(getChunkKey(i), '');
-                    unpackHashes(packed, archivedSet);
-                }
-                activeChunkIndex = latestIndex;
+        if (latestIndex > activeChunkIndex) {
+            for (let i = activeChunkIndex; i < latestIndex; i++) {
+                const packed = await GM.getValue(getChunkKey(i), '');
+                unpackHashes(packed, archivedSet);
             }
-
-            const activePacked = await GM.getValue(getChunkKey(activeChunkIndex), '');
-            const freshSet = new Set();
-            unpackHashes(activePacked, freshSet);
-            activeSet = freshSet;
-        } catch (e) {
-            console.log(e);
+            activeChunkIndex = latestIndex;
         }
+
+        const activePacked = await GM.getValue(getChunkKey(activeChunkIndex), '');
+        const freshSet = new Set();
+        unpackHashes(activePacked, freshSet);
+        activeSet = freshSet;
     }
 
     // Save 22-char Base64 hash; roll over to a new chunk at 4,654 items (~100 KiB)
