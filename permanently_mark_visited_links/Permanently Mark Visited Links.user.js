@@ -1,21 +1,30 @@
 // ==UserScript==
 // @name         Permanently Mark Visited Links
-// @version      0.1.1
+// @namespace    https://github.com/cmicat/userscripts
+// @homepageURL  https://github.com/cmicat/userscripts/tree/master/permanently_mark_visited_links
+// @supportURL   https://github.com/cmicat/userscripts
+// @version      0.1.2
 // @description  Permanently mark visited links, bypassing browser history retention limit. This is done by storing the hash of visited URLs in userscript manager's storage. This extension is compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
 // @match        *://*/*
-// @require      https://cdnjs.cloudflare.com/ajax/libs/murmurhash3js/3.0.1/murmurhash3js.min.js
-// @require      https://cdn.jsdelivr.net/npm/tldts@7.6.9/dist/index.umd.min.js
+// @require      https://cdn.jsdelivr.net/npm/murmurhash3js@3.0.1/murmurhash3js.min.js#sha256-4oWrDBOgi4h0gw6nxAfFjaoPFRpLBre24eoCYoqfKvI=
+// @require      https://cdn.jsdelivr.net/npm/tldts@7.6.10/dist/index.umd.min.js#sha256-0c++JLvaBS89VgqOUVFBKXERb0OxRWh3pX0bCwYfcyA=
 // @grant        GM.getValue
 // @grant        GM.setValue
 // @run-at       document-start
+// @run-in       normal-tabs
 // ==/UserScript==
 
 /*
 # Imported JS Libraries
 
-1. tldts
+- murmurhash3js
+    https://github.com/pid/murmurHash3js/
+    https://www.npmjs.com/package/murmurhash3js
+    https://www.jsdelivr.com/package/npm/murmurhash3js
+
+- tldts
     https://github.com/remusao/tldts
     https://www.npmjs.com/package/tldts
     https://www.jsdelivr.com/package/npm/tldts
