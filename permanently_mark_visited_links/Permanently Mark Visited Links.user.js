@@ -64,74 +64,193 @@
      *      rather than re-querying the entire document or running polling timers.
      */
 
-    const HASH_LEN = 22;          // 128-bit (16 bytes) encoded as unpadded Base64 = 22 chars
-    const MAX_CHUNK_ITEMS = 4654; // 4654 * 22 bytes = 102,388 bytes (~100 KiB)
 
-    const baseDomain = getBaseDomain(window.location.hostname);
-    const metaKey = `v_${baseDomain}_meta`;
+    // 128-bit (16 bytes) encoded as unpadded Base64 = 22 chars
+    const HASH_LEN = 22;
 
-    let archivedSet = new Set(); // Stores 22-char Base64 hashes
-    let activeSet = new Set();   // Stores 22-char Base64 hashes
-    let activeChunkIndex = 0;
+    class Storage {
 
-    function getChunkKey(idx) {
-        return `v_${baseDomain}_chunk_${idx}`;
-    }
+        // 4654 * 22 bytes = 102,388 bytes (~100 KiB)
+        static #MAX_CHUNK_ITEMS = 4654;
 
-    /**
-     * Get base domain from hostname.
-     * "www.service.example.com" => "example.com"
-     *
-     * Currently, public suffixes can be 1-6 levels. This function supports all of them.
-     * See:
-     * 1. https://publicsuffix.org/learn/
-     * 2. https://tld-list.com/tlds-from-a-z
-     *
-     * Supported hostnames:
-     * 1. "localhost"
-     * 2. IP addresses: IPv4 & IPv6
-     * 3. English domain names
-     * 4. Internationalized domain names
-     */
-    function getBaseDomain(hostname) {
-        if (!hostname) {
-            return "";
-        }
+        #baseDomain;
+        #metaKey;
 
-        const host = hostname.toLowerCase();
+        // Stores 22-char Base64 hashes
+        #archivedSet = new Set();
+        // Stores 22-char Base64 hashes
+        #activeSet = new Set();
+        #activeChunkIndex = 0;
 
-        // localhost is not a domain. result.domain will be null.
-        if (host === "localhost") {
-            return host;
-        }
-
-        const result = tldts.parse(
-            host,
-            {
-                allowIcannDomains: true,
-                allowPrivateDomains: true,
-                extractHostname: false,
-                validateHostname: true,
-                detectIp: true,
-                detectSpecialUse: false,
+        constructor() {
+            const hostname = window.location.hostname;
+            this.#baseDomain = Storage.#getBaseDomain(hostname);
+            if (!this.#baseDomain) {
+                throw new Error(`Cannot get base domain for hostname: ${hostname}`);
             }
-        );
-
-        // The result.domain will be null in this case.
-        if (result.isIp) {
-            return host;
+            this.#metaKey = `v_${this.#baseDomain}_meta`;
         }
 
-        // The domain is invalid.
-        if (result.domain === null) {
-            return "";
+        static async newInstance() {
+            const storage = new Storage();
+            await storage.syncChunks();
+            return storage;
         }
 
-        return result.domain;
+        /**
+         * Get base domain from hostname.
+         * "www.service.example.com" => "example.com"
+         *
+         * Currently, public suffixes can be 1-6 levels. This function supports all of them.
+         * See:
+         * 1. https://publicsuffix.org/learn/
+         * 2. https://tld-list.com/tlds-from-a-z
+         *
+         * Supported hostnames:
+         * 1. "localhost"
+         * 2. IP addresses: IPv4 & IPv6
+         * 3. English domain names
+         * 4. Internationalized domain names
+         */
+        static #getBaseDomain(hostname) {
+            if (!hostname) {
+                return "";
+            }
+
+            const host = hostname.toLowerCase();
+
+            // localhost is not a domain. result.domain will be null.
+            if (host === "localhost") {
+                return host;
+            }
+
+            const result = tldts.parse(
+                host,
+                {
+                    allowIcannDomains: true,
+                    allowPrivateDomains: true,
+                    extractHostname: false,
+                    validateHostname: true,
+                    detectIp: true,
+                    detectSpecialUse: false,
+                }
+            );
+
+            // The result.domain will be null in this case.
+            if (result.isIp) {
+                return host;
+            }
+
+            // The domain is invalid.
+            if (result.domain === null) {
+                return "";
+            }
+
+            return result.domain;
+        }
+
+        // Pack Set of 22-char Base64 hashes into a single concatenated string
+        static #packHashes(set) {
+            return [...set].join('');
+        }
+
+        // Unpack concatenated 22-char Base64 string into a target Set
+        static #unpackHashes(packedStr, targetSet) {
+            if (!packedStr || typeof packedStr !== 'string') return;
+            for (let i = 0; i + HASH_LEN <= packedStr.length; i += HASH_LEN) {
+                targetSet.add(packedStr.slice(i, i + HASH_LEN));
+            }
+        }
+
+        async #readActiveIndex() {
+            const metaRaw = await GM.getValue(this.#metaKey, '{"activeIndex":0}');
+            return JSON.parse(metaRaw).activeIndex || 0;
+        }
+
+        // return Promise
+        #writeActiveIndex(index) {
+            return GM.setValue(this.#metaKey, JSON.stringify({activeIndex: index}));
+        }
+
+        #getChunkKey(idx) {
+            return `v_${this.#baseDomain}_chunk_${idx}`;
+        }
+
+        async #readChunk(idx) {
+            const chunkKey = this.#getChunkKey(idx);
+            const packed = await GM.getValue(chunkKey, '');
+
+            const set = new Set();
+            Storage.#unpackHashes(packed, set);
+            return set;
+        }
+
+        // return Promise
+        #writeChunk(idx, chunkSet) {
+            const chunkKey = this.#getChunkKey(idx);
+            const serialized = Storage.#packHashes(chunkSet);
+            return GM.setValue(chunkKey, serialized);
+        }
+
+        // Sync ONLY the chunks for the current base domain
+        async syncChunks() {
+            const latestIndex = await this.#readActiveIndex();
+
+            // Read older chunks
+            if (latestIndex > this.#activeChunkIndex) {
+                const allPromises = [];
+                for (let i = this.#activeChunkIndex; i < latestIndex; i++) {
+                    allPromises.push(this.#readChunk(i));
+                }
+
+                const allResults = await Promise.all(allPromises);
+                allResults.forEach(result => setAddAll(this.#archivedSet, result));
+
+                this.#activeChunkIndex = latestIndex;
+            }
+
+            this.#activeSet = await this.#readChunk(this.#activeChunkIndex);
+        }
+
+        isHashVisited(hash) {
+            return hash !== '' && (this.#activeSet.has(hash) || this.#archivedSet.has(hash));
+        }
+
+        // Save 22-char Base64 hash; roll over to a new chunk at 4,654 items (~100 KiB)
+        async saveUrl(url) {
+            if (!url
+                || url.startsWith('javascript:')
+                || url.startsWith('chrome:')
+                || url.startsWith('about:')) {
+                return;
+            }
+
+            const hash = getUrlHash(url);
+            if (!hash || this.isHashVisited(hash)) return;
+
+            await this.syncChunks();
+            if (this.isHashVisited(hash)) return;
+
+            if (this.#activeSet.size >= Storage.#MAX_CHUNK_ITEMS) {
+                this.#activeSet.forEach(h => this.#archivedSet.add(h));
+                this.#activeChunkIndex += 1;
+                this.#activeSet = new Set([hash]);
+                await this.#writeActiveIndex(this.#activeChunkIndex);
+            } else {
+                this.#activeSet.add(hash);
+            }
+
+            await this.#writeChunk(this.#activeChunkIndex, this.#activeSet);
+        }
     }
 
-    // Normalize URL
-    function cleanSameDomainUrl(url) {
+    const storage = await Storage.newInstance();
+
+    function setAddAll(targetSet, sourceSet) {
+        sourceSet.forEach(element => targetSet.add(element));
+    }
+
+    function cleanUrl(url) {
         if (!url) {
             return '';
         }
@@ -156,89 +275,10 @@
 
     // Synchronously compute 22-char Base64 MurmurHash3 for a same-domain URL
     function getUrlHash(url) {
-        const cleaned = cleanSameDomainUrl(url);
+        const cleaned = cleanUrl(url);
         if (!cleaned) return '';
         const hex = murmurHash3.x86.hash128(cleaned);
         return hex128ToBase64(hex);
-    }
-
-    function isHashVisited(hash) {
-        return hash !== '' && (activeSet.has(hash) || archivedSet.has(hash));
-    }
-
-    // Unpack concatenated 22-char Base64 string into a target Set
-    function unpackHashes(packedStr, targetSet) {
-        if (!packedStr || typeof packedStr !== 'string') return;
-        for (let i = 0; i + HASH_LEN <= packedStr.length; i += HASH_LEN) {
-            targetSet.add(packedStr.slice(i, i + HASH_LEN));
-        }
-    }
-
-    // Pack Set of 22-char Base64 hashes into a single concatenated string
-    function packHashes(set) {
-        return [...set].join('');
-    }
-
-    // Load older chunks ONCE on initial page load
-    async function initStorage() {
-        const metaRaw = await GM.getValue(metaKey, '{"activeIndex":0}');
-        const meta = JSON.parse(metaRaw);
-        activeChunkIndex = meta.activeIndex || 0;
-
-        const olderPromises = [];
-        for (let i = 0; i < activeChunkIndex; i++) {
-            olderPromises.push(GM.getValue(getChunkKey(i), ''));
-        }
-        const olderResults = await Promise.all(olderPromises);
-        olderResults.forEach(packed => unpackHashes(packed, archivedSet));
-
-        await syncActiveChunk();
-    }
-
-    // Sync ONLY the active chunk for the current base domain
-    async function syncActiveChunk() {
-        const metaRaw = await GM.getValue(metaKey, '{"activeIndex":0}');
-        const latestIndex = JSON.parse(metaRaw).activeIndex || 0;
-
-        if (latestIndex > activeChunkIndex) {
-            for (let i = activeChunkIndex; i < latestIndex; i++) {
-                const packed = await GM.getValue(getChunkKey(i), '');
-                unpackHashes(packed, archivedSet);
-            }
-            activeChunkIndex = latestIndex;
-        }
-
-        const activePacked = await GM.getValue(getChunkKey(activeChunkIndex), '');
-        const freshSet = new Set();
-        unpackHashes(activePacked, freshSet);
-        activeSet = freshSet;
-    }
-
-    // Save 22-char Base64 hash; roll over to a new chunk at 4,654 items (~100 KiB)
-    async function saveUrl(url) {
-        if (!url
-            || url.startsWith('javascript:')
-            || url.startsWith('chrome:')
-            || url.startsWith('about:')) {
-            return;
-        }
-
-        const hash = getUrlHash(url);
-        if (!hash || isHashVisited(hash)) return;
-
-        await syncActiveChunk();
-        if (isHashVisited(hash)) return;
-
-        if (activeSet.size >= MAX_CHUNK_ITEMS) {
-            activeSet.forEach(h => archivedSet.add(h));
-            activeChunkIndex += 1;
-            activeSet = new Set([hash]);
-            await GM.setValue(metaKey, JSON.stringify({activeIndex: activeChunkIndex}));
-        } else {
-            activeSet.add(hash);
-        }
-
-        await GM.setValue(getChunkKey(activeChunkIndex), packHashes(activeSet));
     }
 
     function injectCSS() {
@@ -260,14 +300,14 @@
 
         if (root.matches && root.matches('a[href]:not(.custom-visited)')) {
             const hash = getUrlHash(root.href);
-            if (isHashVisited(hash)) root.classList.add('custom-visited');
+            if (storage.isHashVisited(hash)) root.classList.add('custom-visited');
         }
 
         const unvisitedLinks = root.querySelectorAll('a[href]:not(.custom-visited)');
         for (let i = 0; i < unvisitedLinks.length; i++) {
             const a = unvisitedLinks[i];
             const hash = getUrlHash(a.href);
-            if (isHashVisited(hash)) {
+            if (storage.isHashVisited(hash)) {
                 a.classList.add('custom-visited');
             }
         }
@@ -278,7 +318,7 @@
             const link = e.target.closest('a[href]');
 
             if (link) {
-                await saveUrl(link.href);
+                await storage.saveUrl(link.href);
                 markVisitedLinks(link);
             }
         }
@@ -321,7 +361,7 @@
     // Listen Single-Page App (SPA) route changes
     function listenToSinglePageAppRouteChangeEvents() {
         async function onUrlChange() {
-            await saveUrl(window.location.href);
+            await storage.saveUrl(window.location.href);
             markVisitedLinks();
         }
 
@@ -342,7 +382,7 @@
 
     function listenToTabAndWindowEvents() {
         async function syncAndMark() {
-            await syncActiveChunk();
+            await storage.syncChunks();
             markVisitedLinks();
         }
 
@@ -404,11 +444,8 @@
     }
 
     async function main() {
-        if (!baseDomain) return;
-
-        // Initial load & save current page
-        await initStorage();
-        await saveUrl(window.location.href);
+        // save current page
+        await storage.saveUrl(window.location.href);
 
         // Capture link interactions
         listenToPointerEvents();
