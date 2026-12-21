@@ -1,10 +1,10 @@
 // ==UserScript==
-// @name         Permanently Mark Visited Links
+// @name         Store and Highlight Visited Links
 // @namespace    https://github.com/cmicat/userscripts
-// @homepageURL  https://github.com/cmicat/userscripts/tree/master/permanently_mark_visited_links
+// @homepageURL  https://github.com/cmicat/userscripts
 // @supportURL   https://github.com/cmicat/userscripts
-// @version      0.2.0
-// @description  Permanently mark visited links, bypassing browser history retention limit. This is done by storing the hash of visited URLs in userscript manager's storage. This extension is compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
+// @version      0.3.0
+// @description  Store the hash of visited links in userscript manager's storage, and highlight these links in webpages. The highlighting will survive after browser history erasure, such as erasure caused by browser history retention limit. Compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
 // @match        *://*/*
@@ -344,7 +344,7 @@
             }
         }
 
-        markVisitedLinks(root = document) {
+        highlightVisitedLinks(root = document) {
             if (!root || !root.querySelectorAll) return;
 
             // Check if `root` itself is an <a> element
@@ -390,7 +390,7 @@
 
             if (link) {
                 await storage.saveUrl(link.href);
-                linkTextHighlighter.markVisitedLinks(link);
+                linkTextHighlighter.highlightVisitedLinks(link);
             }
         }
 
@@ -433,7 +433,7 @@
     function listenToSinglePageAppRouteChangeEvents() {
         async function onUrlChange() {
             await storage.saveUrl(window.location.href);
-            linkTextHighlighter.markVisitedLinks();
+            linkTextHighlighter.highlightVisitedLinks();
         }
 
         const origPushState = history.pushState;
@@ -452,16 +452,16 @@
     }
 
     function listenToTabAndWindowEvents() {
-        async function syncAndMark() {
+        async function syncAndHighlight() {
             await storage.syncChunks();
-            linkTextHighlighter.markVisitedLinks();
+            linkTextHighlighter.highlightVisitedLinks();
         }
 
-        window.addEventListener('focus', syncAndMark);
-        window.addEventListener('pageshow', syncAndMark);
+        window.addEventListener('focus', syncAndHighlight);
+        window.addEventListener('pageshow', syncAndHighlight);
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) {
-                syncAndMark();
+                syncAndHighlight();
             }
         });
     }
@@ -475,7 +475,7 @@
             debounceTimer = null;
             pendingNodes.forEach(node => {
                 if (node.isConnected) {
-                    linkTextHighlighter.markVisitedLinks(node);
+                    linkTextHighlighter.highlightVisitedLinks(node);
                 }
             });
             pendingNodes.clear();
@@ -499,7 +499,7 @@
 
         function initObserver() {
             linkTextHighlighter.injectCSS();
-            linkTextHighlighter.markVisitedLinks();
+            linkTextHighlighter.highlightVisitedLinks();
 
             if (document.body) {
                 const observer = new MutationObserver(mutationCallback);
