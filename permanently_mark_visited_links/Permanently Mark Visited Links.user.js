@@ -3,7 +3,7 @@
 // @namespace    https://github.com/cmicat/userscripts
 // @homepageURL  https://github.com/cmicat/userscripts/tree/master/permanently_mark_visited_links
 // @supportURL   https://github.com/cmicat/userscripts
-// @version      0.1.2
+// @version      0.2.0
 // @description  Permanently mark visited links, bypassing browser history retention limit. This is done by storing the hash of visited URLs in userscript manager's storage. This extension is compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
