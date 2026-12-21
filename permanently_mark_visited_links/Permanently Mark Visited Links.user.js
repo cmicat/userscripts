@@ -76,10 +76,6 @@
 
             const u = new URL(url, document.baseURI);
 
-            if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-                return '';
-            }
-
             return (u.origin + u.pathname).replace(/\/$/, '') + u.search;
         }
 
@@ -251,10 +247,7 @@
 
         // Save 22-char Base64 hash; roll over to a new chunk at 4,654 items (~100 KiB)
         async saveUrl(url) {
-            if (!url
-                || url.startsWith('javascript:')
-                || url.startsWith('chrome:')
-                || url.startsWith('about:')) {
+            if (shouldIgnoreUrl(url)) {
                 return;
             }
 
@@ -277,36 +270,118 @@
         }
     }
 
-    const CSS_FOR_VISITED_LINKS = `
-            a.custom-visited,
-            a.custom-visited * {
+    class LinkTextHighlighter {
+        static #INJECTED_CSS_ID = "universal-visited-style";
+        static #CSS_CLASS_NAME = "custom-visited";
+
+        static #CSS_FOR_VISITED_LINKS = `
+            ::highlight(${LinkTextHighlighter.#CSS_CLASS_NAME}) {
                 color: #808080 !important;
-                opacity: 1 !important;
             }
         `;
 
+        // Precompiled regex: matches any visible Unicode character (excludes whitespace and control chars)
+        static #HAS_VISIBLE_CHAR_REGEX = /[^\p{White_Space}\p{C}]/u;
+
+        #visitedHighlight = new Highlight();
+
+        // Track already highlighted <a> elements and the hash of the href that they are associated with
+        // Using a WeakMap instead of a WeakSet, so the code can also handle SPA links whose `href` changes dynamically
+        #highlighted = new WeakMap();
+
+        constructor() {
+            CSS.highlights.set(LinkTextHighlighter.#CSS_CLASS_NAME, this.#visitedHighlight);
+        }
+
+        #highlightTextInLink(a) {
+            const walker = document.createTreeWalker(
+                a,
+                NodeFilter.SHOW_TEXT,
+                {
+                    acceptNode(node) {
+                        const parent = node.parentElement;
+                        if (!parent) return NodeFilter.FILTER_REJECT;
+
+                        // Skip non-rendered tags
+                        const tag = parent.tagName;
+                        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
+                            return NodeFilter.FILTER_REJECT;
+                        }
+
+                        // Only accept text nodes containing at least one visible character
+                        return LinkTextHighlighter.#HAS_VISIBLE_CHAR_REGEX.test(node.nodeValue)
+                            ? NodeFilter.FILTER_ACCEPT
+                            : NodeFilter.FILTER_REJECT;
+                    }
+                }
+            );
+
+            let textNode;
+            while ((textNode = walker.nextNode())) {
+                /*
+                It is possible to have this DOM structure:
+                `<a><svg></svg><i></i>text</a>`; `<svg></svg>` and `<i></i>` do not have text in them.
+
+                If we set 'custom-visited' on <a> element itself, <svg> and <i> elements will also be highlighted.
+                Using CSS highlights API on text range only solves this problem.
+                 */
+                const range = new Range();
+                range.selectNodeContents(textNode);
+                this.#visitedHighlight.add(range);
+            }
+        }
+
+        #processLink(a) {
+            const currentHref = a.href;
+            if (shouldIgnoreUrl(currentHref)) return;
+
+            const hash = UrlHasher.hash(currentHref);
+
+            // Skip if this exact <a> element was already highlighted and the link is not changed
+            if (storage.isHashVisited(hash) && this.#highlighted.get(a) !== hash) {
+                this.#highlighted.set(a, hash);
+                this.#highlightTextInLink(a);
+            }
+        }
+
+        markVisitedLinks(root = document) {
+            if (!root || !root.querySelectorAll) return;
+
+            // Check if `root` itself is an <a> element
+            if (root.matches && root.matches('a[href]')) {
+                this.#processLink(root);
+            }
+
+            // Check all descendant <a> elements
+            const links = root.querySelectorAll('a[href]');
+            for (let i = 0; i < links.length; i++) {
+                this.#processLink(links[i]);
+            }
+        }
+
+        injectCSS() {
+            if (document.getElementById(LinkTextHighlighter.#INJECTED_CSS_ID)) return;
+            const style = document.createElement('style');
+            style.id = LinkTextHighlighter.#INJECTED_CSS_ID;
+            style.textContent = LinkTextHighlighter.#CSS_FOR_VISITED_LINKS;
+            (document.head || document.documentElement).appendChild(style);
+        }
+    }
+
     const storage = await Storage.newInstance();
+    const linkTextHighlighter = new LinkTextHighlighter();
 
     function setAddAll(targetSet, sourceSet) {
         sourceSet.forEach(element => targetSet.add(element));
     }
 
-    function markVisitedLinks(root = document) {
-        if (!root || !root.querySelectorAll) return;
-
-        if (root.matches && root.matches('a[href]:not(.custom-visited)')) {
-            const hash = UrlHasher.hash(root.href);
-            if (storage.isHashVisited(hash)) root.classList.add('custom-visited');
-        }
-
-        const unvisitedLinks = root.querySelectorAll('a[href]:not(.custom-visited)');
-        for (let i = 0; i < unvisitedLinks.length; i++) {
-            const a = unvisitedLinks[i];
-            const hash = UrlHasher.hash(a.href);
-            if (storage.isHashVisited(hash)) {
-                a.classList.add('custom-visited');
-            }
-        }
+    function shouldIgnoreUrl(url) {
+        return !url
+            || url.startsWith('javascript:')
+            || url.startsWith('chrome:')
+            || url.startsWith('about:')
+            || (!url.startsWith('http:')
+                && !url.startsWith('https:'));
     }
 
     function listenToPointerEvents() {
@@ -315,7 +390,7 @@
 
             if (link) {
                 await storage.saveUrl(link.href);
-                markVisitedLinks(link);
+                linkTextHighlighter.markVisitedLinks(link);
             }
         }
 
@@ -358,7 +433,7 @@
     function listenToSinglePageAppRouteChangeEvents() {
         async function onUrlChange() {
             await storage.saveUrl(window.location.href);
-            markVisitedLinks();
+            linkTextHighlighter.markVisitedLinks();
         }
 
         const origPushState = history.pushState;
@@ -379,7 +454,7 @@
     function listenToTabAndWindowEvents() {
         async function syncAndMark() {
             await storage.syncChunks();
-            markVisitedLinks();
+            linkTextHighlighter.markVisitedLinks();
         }
 
         window.addEventListener('focus', syncAndMark);
@@ -396,19 +471,11 @@
         let pendingNodes = new Set();
         let debounceTimer = null;
 
-        function injectCSS() {
-            if (document.getElementById('universal-visited-style')) return;
-            const style = document.createElement('style');
-            style.id = 'universal-visited-style';
-            style.textContent = CSS_FOR_VISITED_LINKS;
-            (document.head || document.documentElement).appendChild(style);
-        }
-
         function processPendingNodes() {
             debounceTimer = null;
             pendingNodes.forEach(node => {
                 if (node.isConnected) {
-                    markVisitedLinks(node);
+                    linkTextHighlighter.markVisitedLinks(node);
                 }
             });
             pendingNodes.clear();
@@ -431,8 +498,8 @@
         }
 
         function initObserver() {
-            injectCSS();
-            markVisitedLinks();
+            linkTextHighlighter.injectCSS();
+            linkTextHighlighter.markVisitedLinks();
 
             if (document.body) {
                 const observer = new MutationObserver(mutationCallback);
