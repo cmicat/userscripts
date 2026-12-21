@@ -64,9 +64,42 @@
      *      rather than re-querying the entire document or running polling timers.
      */
 
+    class UrlHasher {
 
-    // 128-bit (16 bytes) encoded as unpadded Base64 = 22 chars
-    const HASH_LEN = 22;
+        // 128-bit (16 bytes) encoded as unpadded Base64 = 22 chars
+        static HASH_LEN = 22;
+
+        static #cleanUrl(url) {
+            if (!url) {
+                return '';
+            }
+
+            const u = new URL(url, document.baseURI);
+
+            if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+                return '';
+            }
+
+            return (u.origin + u.pathname).replace(/\/$/, '') + u.search;
+        }
+
+        // Convert 32-char hex MurmurHash3 output (16 bytes) into 22-char unpadded Base64
+        static #hex128ToBase64(hex) {
+            let binary = '';
+            for (let i = 0; i < 32; i += 2) {
+                binary += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+            }
+            return btoa(binary).slice(0, UrlHasher.HASH_LEN);
+        }
+
+        // Synchronously compute 22-char Base64 MurmurHash3 for a same-domain URL
+        static hash(url) {
+            const cleaned = UrlHasher.#cleanUrl(url);
+            if (!cleaned) return '';
+            const hex = murmurHash3.x86.hash128(cleaned);
+            return UrlHasher.#hex128ToBase64(hex);
+        }
+    }
 
     class Storage {
 
@@ -157,8 +190,8 @@
         // Unpack concatenated 22-char Base64 string into a target Set
         static #unpackHashes(packedStr, targetSet) {
             if (!packedStr || typeof packedStr !== 'string') return;
-            for (let i = 0; i + HASH_LEN <= packedStr.length; i += HASH_LEN) {
-                targetSet.add(packedStr.slice(i, i + HASH_LEN));
+            for (let i = 0; i + UrlHasher.HASH_LEN <= packedStr.length; i += UrlHasher.HASH_LEN) {
+                targetSet.add(packedStr.slice(i, i + UrlHasher.HASH_LEN));
             }
         }
 
@@ -225,7 +258,7 @@
                 return;
             }
 
-            const hash = getUrlHash(url);
+            const hash = UrlHasher.hash(url);
             if (!hash || this.isHashVisited(hash)) return;
 
             await this.syncChunks();
@@ -250,37 +283,6 @@
         sourceSet.forEach(element => targetSet.add(element));
     }
 
-    function cleanUrl(url) {
-        if (!url) {
-            return '';
-        }
-
-        const u = new URL(url, document.baseURI);
-
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-            return '';
-        }
-
-        return (u.origin + u.pathname).replace(/\/$/, '') + u.search;
-    }
-
-    // Convert 32-char hex MurmurHash3 output (16 bytes) into 22-char unpadded Base64
-    function hex128ToBase64(hex) {
-        let binary = '';
-        for (let i = 0; i < 32; i += 2) {
-            binary += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
-        }
-        return btoa(binary).slice(0, HASH_LEN);
-    }
-
-    // Synchronously compute 22-char Base64 MurmurHash3 for a same-domain URL
-    function getUrlHash(url) {
-        const cleaned = cleanUrl(url);
-        if (!cleaned) return '';
-        const hex = murmurHash3.x86.hash128(cleaned);
-        return hex128ToBase64(hex);
-    }
-
     function injectCSS() {
         if (document.getElementById('universal-visited-style')) return;
         const style = document.createElement('style');
@@ -299,14 +301,14 @@
         if (!root || !root.querySelectorAll) return;
 
         if (root.matches && root.matches('a[href]:not(.custom-visited)')) {
-            const hash = getUrlHash(root.href);
+            const hash = UrlHasher.hash(root.href);
             if (storage.isHashVisited(hash)) root.classList.add('custom-visited');
         }
 
         const unvisitedLinks = root.querySelectorAll('a[href]:not(.custom-visited)');
         for (let i = 0; i < unvisitedLinks.length; i++) {
             const a = unvisitedLinks[i];
-            const hash = getUrlHash(a.href);
+            const hash = UrlHasher.hash(a.href);
             if (storage.isHashVisited(hash)) {
                 a.classList.add('custom-visited');
             }
