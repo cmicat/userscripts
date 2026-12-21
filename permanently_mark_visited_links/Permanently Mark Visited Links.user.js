@@ -343,7 +343,6 @@
     function listenToTabAndWindowEvents() {
         async function syncAndMark() {
             await syncActiveChunk();
-            injectCSS();
             markVisitedLinks();
         }
 
