@@ -370,27 +370,28 @@
             pendingNodes.clear();
         }
 
+        function mutationCallback(mutations) {
+            for (let i = 0; i < mutations.length; i++) {
+                const added = mutations[i].addedNodes;
+                for (let j = 0; j < added.length; j++) {
+                    if (added[j].nodeType === Node.ELEMENT_NODE) {
+                        pendingNodes.add(added[j]);
+                    }
+                }
+            }
+
+            if (pendingNodes.size > 0 && !debounceTimer) {
+                // Use 200ms delay to aggregate multiple updates in one operation.
+                debounceTimer = setTimeout(processPendingNodes, 200);
+            }
+        }
+
         function initObserver() {
             injectCSS();
             markVisitedLinks();
 
             if (document.body) {
-                const observer = new MutationObserver(mutations => {
-                    for (let i = 0; i < mutations.length; i++) {
-                        const added = mutations[i].addedNodes;
-                        for (let j = 0; j < added.length; j++) {
-                            if (added[j].nodeType === Node.ELEMENT_NODE) {
-                                pendingNodes.add(added[j]);
-                            }
-                        }
-                    }
-
-                    if (pendingNodes.size > 0 && !debounceTimer) {
-                        // Use 200ms delay to aggregate multiple updates in one operation.
-                        debounceTimer = setTimeout(processPendingNodes, 200);
-                    }
-                });
-
+                const observer = new MutationObserver(mutationCallback);
                 observer.observe(document.body, {childList: true, subtree: true});
             }
         }
