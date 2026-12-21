@@ -277,24 +277,18 @@
         }
     }
 
-    const storage = await Storage.newInstance();
-
-    function setAddAll(targetSet, sourceSet) {
-        sourceSet.forEach(element => targetSet.add(element));
-    }
-
-    function injectCSS() {
-        if (document.getElementById('universal-visited-style')) return;
-        const style = document.createElement('style');
-        style.id = 'universal-visited-style';
-        style.textContent = `
+    const CSS_FOR_VISITED_LINKS = `
             a.custom-visited,
             a.custom-visited * {
                 color: #808080 !important;
                 opacity: 1 !important;
             }
         `;
-        (document.head || document.documentElement).appendChild(style);
+
+    const storage = await Storage.newInstance();
+
+    function setAddAll(targetSet, sourceSet) {
+        sourceSet.forEach(element => targetSet.add(element));
     }
 
     function markVisitedLinks(root = document) {
@@ -401,6 +395,14 @@
         // Debounced MutationObserver scanning ONLY newly added nodes
         let pendingNodes = new Set();
         let debounceTimer = null;
+
+        function injectCSS() {
+            if (document.getElementById('universal-visited-style')) return;
+            const style = document.createElement('style');
+            style.id = 'universal-visited-style';
+            style.textContent = CSS_FOR_VISITED_LINKS;
+            (document.head || document.documentElement).appendChild(style);
+        }
 
         function processPendingNodes() {
             debounceTimer = null;
