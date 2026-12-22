@@ -376,12 +376,7 @@
     }
 
     function shouldIgnoreUrl(url) {
-        return !url
-            || url.startsWith('javascript:')
-            || url.startsWith('chrome:')
-            || url.startsWith('about:')
-            || (!url.startsWith('http:')
-                && !url.startsWith('https:'));
+        return !url || (!url.startsWith('http:') && !url.startsWith('https:'));
     }
 
     function listenToPointerEvents() {
