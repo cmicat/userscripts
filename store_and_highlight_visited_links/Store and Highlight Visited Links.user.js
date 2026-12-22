@@ -3,7 +3,7 @@
 // @namespace    https://github.com/cmicat/userscripts
 // @homepageURL  https://github.com/cmicat/userscripts
 // @supportURL   https://github.com/cmicat/userscripts
-// @version      0.3.1
+// @version      0.3.2
 // @description  Store the hash of visited links in userscript manager's storage, and highlight these links in webpages. The highlighting will survive after browser history erasure, such as erasure caused by browser history retention limit. Compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
@@ -42,26 +42,36 @@
      *    - Avoids legacy synchronous GM_* preloading emulation, preventing the extension
      *      from loading the entire database into every tab's memory before script startup.
      *
-     * 2. Base-Domain Partitioning:
-     *    - Isolates storage keys per base domain (e.g., "example.com", "example.com.cn"),
+     * 2. Base-Domain Partitioning (Single-Domain Scope by Design):
+     *    - Isolates storage keys per current page's base domain (e.g., "example.com", "example.com.cn"),
      *      so each tab only reads, holds in RAM, and writes data for its own website.
+     *    - Cross-domain link lookups are intentionally omitted: links rarely repeat across unrelated
+     *      domains, single-domain scoping avoids leaking visited history across origins (matching
+     *      native browser :visited isolation), and avoids reading dozens of external storage keys
+     *      on link-heavy pages.
      *
      * 3. Two-Tier Chunked Storage (100 KiB Cap per Chunk):
      *    - Splits each domain's history into immutable archived chunks and one active chunk.
      *    - Archived chunks are loaded once in parallel on initial page load and cached in
      *      memory; only the active chunk (<= 100 KiB) is synced and rewritten on writes or
      *      tab focus changes.
+     *    - Cross-tab write mutexes/queues are intentionally omitted: GM.* APIs lack atomic
+     *      compareAndSet, so multi-tab concurrency cannot be strictly guaranteed, and human
+     *      click intervals make same-domain write races negligible.
      *
      * 4. Synchronous 128-Bit MurmurHash3 + Packed Base64 Encoding:
      *    - Hashes URLs synchronously via MurmurHash3 (working identically on http:// and
      *      https:// without Web Crypto async/Secure-Context overhead).
      *    - Packs each 16-byte hash into a fixed 22-character unpadded Base64 string and
      *      concatenates entries without JSON delimiters, fitting 4,654 URLs per 100 KiB chunk.
+     *    - Hash fragments (#...) are intentionally omitted.
      *
      * 5. O(1) In-Memory Lookups & Targeted DOM Observation:
      *    - Uses JavaScript Sets for O(1) visited-link checks.
-     *    - Debounces MutationObserver callbacks (200 ms) and scans only newly added DOM nodes
-     *      rather than re-querying the entire document or running polling timers.
+     *    - Debounces MutationObserver callbacks (200 ms) and scans only newly added nodes or
+     *      mutated `href` attributes rather than re-querying the entire document or polling.
+     *    - History API hooks (pushState/replaceState) are intentionally omitted: SPA websites are
+     *      not targeted, and standard link clicks are already captured via pointer listeners.
      */
 
     class UrlHasher {
@@ -88,7 +98,7 @@
             return btoa(binary).slice(0, UrlHasher.HASH_LEN);
         }
 
-        // Synchronously compute 22-char Base64 MurmurHash3 for a same-domain URL
+        // Synchronously compute 22-char Base64 MurmurHash3 for a URL
         static hash(url) {
             const cleaned = UrlHasher.#cleanUrl(url);
             if (!cleaned) return '';
@@ -285,15 +295,27 @@
 
         #visitedHighlight = new Highlight();
 
-        // Track already highlighted <a> elements and the hash of the href that they are associated with
-        // Using a WeakMap instead of a WeakSet, so the code can also handle SPA links whose `href` changes dynamically
+        // Track already highlighted <a> elements, the hash of the href that they are associated with,
+        // and their created Range objects, so stale ranges can be removed if `href` changes dynamically.
+        // Map<HTMLAnchorElement, { hash: string, ranges: Range[] }>
         #highlighted = new WeakMap();
 
         constructor() {
             CSS.highlights.set(LinkTextHighlighter.#CSS_CLASS_NAME, this.#visitedHighlight);
         }
 
+        #clearHighlightForLink(a) {
+            const entry = this.#highlighted.get(a);
+            if (!entry) return;
+
+            for (let i = 0; i < entry.ranges.length; i++) {
+                this.#visitedHighlight.delete(entry.ranges[i]);
+            }
+            this.#highlighted.delete(a);
+        }
+
         #highlightTextInLink(a) {
+            const ranges = [];
             const walker = document.createTreeWalker(
                 a,
                 NodeFilter.SHOW_TEXT,
@@ -328,19 +350,33 @@
                 const range = new Range();
                 range.selectNodeContents(textNode);
                 this.#visitedHighlight.add(range);
+                ranges.push(range);
             }
+
+            return ranges;
         }
 
         #processLink(a) {
             const currentHref = a.href;
-            if (shouldIgnoreUrl(currentHref)) return;
+            if (shouldIgnoreUrl(currentHref)) {
+                this.#clearHighlightForLink(a);
+                return;
+            }
 
             const hash = UrlHasher.hash(currentHref);
+            const existing = this.#highlighted.get(a);
 
-            // Skip if this exact <a> element was already highlighted and the link is not changed
-            if (storage.isHashVisited(hash) && this.#highlighted.get(a) !== hash) {
-                this.#highlighted.set(a, hash);
-                this.#highlightTextInLink(a);
+            // Skip if this exact <a> element was already highlighted and its href has not changed
+            if (existing && existing.hash === hash) return;
+
+            // Remove stale highlight ranges if the element's href changed
+            if (existing) {
+                this.#clearHighlightForLink(a);
+            }
+
+            if (storage.isHashVisited(hash)) {
+                const ranges = this.#highlightTextInLink(a);
+                this.#highlighted.set(a, {hash, ranges});
             }
         }
 
@@ -359,6 +395,7 @@
             }
         }
 
+        // GreaseMonkey does not have GM.addStyle API, so this is done manually.
         injectCSS() {
             if (document.getElementById(LinkTextHighlighter.#INJECTED_CSS_ID)) return;
             const style = document.createElement('style');
@@ -425,28 +462,6 @@
          */
     }
 
-    // Listen Single-Page App (SPA) route changes
-    function listenToSinglePageAppRouteChangeEvents() {
-        async function onUrlChange() {
-            await storage.saveUrl(window.location.href);
-            linkTextHighlighter.highlightVisitedLinks();
-        }
-
-        const origPushState = history.pushState;
-        history.pushState = async function (...args) {
-            origPushState.apply(this, args);
-            await onUrlChange();
-        };
-
-        const origReplaceState = history.replaceState;
-        history.replaceState = async function (...args) {
-            origReplaceState.apply(this, args);
-            await onUrlChange();
-        };
-
-        window.addEventListener('popstate', onUrlChange);
-    }
-
     function listenToTabAndWindowEvents() {
         async function syncAndHighlight() {
             await storage.syncChunks();
@@ -463,7 +478,7 @@
     }
 
     function registerMutationObserver() {
-        // Debounced MutationObserver scanning ONLY newly added nodes
+        // Debounced MutationObserver scanning ONLY newly added nodes and mutated `href` attributes
         let pendingNodes = new Set();
         let debounceTimer = null;
 
@@ -479,10 +494,15 @@
 
         function mutationCallback(mutations) {
             for (let i = 0; i < mutations.length; i++) {
-                const added = mutations[i].addedNodes;
-                for (let j = 0; j < added.length; j++) {
-                    if (added[j].nodeType === Node.ELEMENT_NODE) {
-                        pendingNodes.add(added[j]);
+                const mutation = mutations[i];
+                if (mutation.type === 'attributes') {
+                    pendingNodes.add(mutation.target);
+                } else {
+                    const added = mutation.addedNodes;
+                    for (let j = 0; j < added.length; j++) {
+                        if (added[j].nodeType === Node.ELEMENT_NODE) {
+                            pendingNodes.add(added[j]);
+                        }
                     }
                 }
             }
@@ -499,7 +519,12 @@
 
             if (document.body) {
                 const observer = new MutationObserver(mutationCallback);
-                observer.observe(document.body, {childList: true, subtree: true});
+                observer.observe(document.body, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['href']
+                });
             }
         }
 
@@ -524,7 +549,6 @@
 
         // Capture link interactions
         listenToPointerEvents();
-        listenToSinglePageAppRouteChangeEvents();
 
         // Sync active chunk on tab switch/focus
         listenToTabAndWindowEvents();
