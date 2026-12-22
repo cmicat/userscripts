@@ -3,7 +3,7 @@
 // @namespace    https://github.com/cmicat/userscripts
 // @homepageURL  https://github.com/cmicat/userscripts
 // @supportURL   https://github.com/cmicat/userscripts
-// @version      0.3.0
+// @version      0.3.1
 // @description  Store the hash of visited links in userscript manager's storage, and highlight these links in webpages. The highlighting will survive after browser history erasure, such as erasure caused by browser history retention limit. Compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
@@ -368,6 +368,7 @@
         }
     }
 
+    const isInIframe = window.parent !== window.self;
     const storage = await Storage.newInstance();
     const linkTextHighlighter = new LinkTextHighlighter();
 
@@ -510,8 +511,16 @@
     }
 
     async function main() {
-        // save current page
-        await storage.saveUrl(window.location.href);
+        if (!isInIframe) {
+            /*
+            Save current page if it is not embedded in an <iframe>.
+            URL of iframe does not need to be saved, because they are highly unlike to be references in other pages.
+            This aligns with browsers' history logic: Browsers only save the top visited page's URL, not every
+            embedded iframe's URL.
+            For links clicked in iframes, their URLs will still be saved.
+             */
+            await storage.saveUrl(window.location.href);
+        }
 
         // Capture link interactions
         listenToPointerEvents();
