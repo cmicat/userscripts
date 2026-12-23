@@ -3,7 +3,7 @@
 // @namespace    https://github.com/cmicat/userscripts
 // @homepageURL  https://github.com/cmicat/userscripts
 // @supportURL   https://github.com/cmicat/userscripts
-// @version      0.3.3
+// @version      0.3.4
 // @description  Store the hash of visited links in userscript manager's storage, and highlight these links in webpages. The highlighting will survive after browser history erasure, such as erasure caused by browser history retention limit. Compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
@@ -97,55 +97,45 @@
         }
     }
 
-    class Storage {
+    class PartitionKey {
 
-        // 4654 * 22 bytes = 102,388 bytes (~100 KiB)
-        static #MAX_CHUNK_ITEMS = 4654;
+        /*
+         * # Opaque Partition Key Cases (origin === "null")
+         * Chrome Behavior: Never stores or highlights `:visited` links if either `topLevelSite` or `frameOrigin`
+         * is opaque.
+         * This script: Never stores or highlights `custom-visited` links if either `topLevelSite` or `frameSite`
+         * is opaque.
+         *
+         * # Difference of the Partition Key Format between Google Chrome and This Script
+         * ## Google Chrome
+         * Google Chrome uses (topLevelSite, frameOrigin) as the partition key.
+         * ## This Script
+         * This script uses (topLevelSite, frameSite) as the partition key. This lessens the data isolation
+         * between sites, making links in different subdomains of one site share the visited status.
+         * The data isolation is good enough for a visited link tracking userscript:
+         * 1. By using Public Suffix List (powered by tldts), most multi-tenant public suffixes are already
+         * processed.
+         * 2. For public suffixes that are not in the Public Suffix List, if the server sends HTTP header
+         * `Content-Security-Policy: sandbox` (without `allow-same-origin`), the topLevelSite and frameSite
+         * will be opaque. Therefore, the recording and highlighting will be disabled.
+         *
+         * # References
+         * 1. [Making :visited more private](https://developer.chrome.com/blog/visited-links)
+         * 2. [components/visitedlink/common/visitedlink_common.h](https://source.chromium.org/chromium/chromium/src/+/main:components/visitedlink/common/visitedlink_common.h;l=214-223;drc=8a0332eb5414b0ec15fc5d5dbf0cae2abe2b782a)
+         * 3. [components/visitedlink/common/visitedlink_common.cc](https://source.chromium.org/chromium/chromium/src/+/main:components/visitedlink/common/visitedlink_common.cc;l=135-163;drc=8a0332eb5414b0ec15fc5d5dbf0cae2abe2b782a)
+         * 4. [Explainer: Partitioning :visited links history](https://github.com/explainers-by-googlers/Partitioning-visited-links-history/blob/main/README.md)
+         */
 
-        #keyPrefix;
-        #metaKey;
-
-        // Stores 22-char Base64 hashes
-        #archivedSet = new Set();
-        // Stores 22-char Base64 hashes
-        #activeSet = new Set();
-        #activeChunkIndex = 0;
+        topLevelSite;
+        frameSite;
 
         constructor(topLevelSite, frameSite) {
-            // "v" is the shorthand for "visited"
-            this.#keyPrefix = `v|${topLevelSite}|${frameSite}`;
-            this.#metaKey = `${this.#keyPrefix}|meta`;
+            this.topLevelSite = topLevelSite;
+            this.frameSite = frameSite;
         }
 
-        static async newInstance() {
-            /*
-             * # Opaque Partition Key Cases (origin === "null")
-             * Chrome Behavior: Never stores or highlights `:visited` links if either `topLevelSite` or `frameOrigin`
-             * is opaque.
-             * This script: Never stores or highlights `custom-visited` links if either `topLevelSite` or `frameSite`
-             * is opaque.
-             *
-             * # Partition Key Change
-             * ## Google Chrome
-             * Google Chrome uses (topLevelSite, frameOrigin) as the partition key.
-             * ## This Script
-             * This script uses (topLevelSite, frameSite) as the partition key. This lessens the data isolation
-             * between sites, making links in different subdomains of one site share the visited status.
-             * The data isolation is good enough for a visited link tracking userscript:
-             * 1. By using Public Suffix List (powered by tldts), most multi-tenant public suffixes are already
-             * processed.
-             * 2. For public suffixes that are not in the Public Suffix List, if the server sends HTTP header
-             * `Content-Security-Policy: sandbox` (without `allow-same-origin`), the topLevelSite and frameSite
-             * will be opaque. Therefore, the recording and highlighting will be disabled.
-             *
-             * # References
-             * 1. [Making :visited more private](https://developer.chrome.com/blog/visited-links)
-             * 2. [components/visitedlink/common/visitedlink_common.h](https://source.chromium.org/chromium/chromium/src/+/main:components/visitedlink/common/visitedlink_common.h;l=214-223;drc=8a0332eb5414b0ec15fc5d5dbf0cae2abe2b782a)
-             * 3. [components/visitedlink/common/visitedlink_common.cc](https://source.chromium.org/chromium/chromium/src/+/main:components/visitedlink/common/visitedlink_common.cc;l=135-163;drc=8a0332eb5414b0ec15fc5d5dbf0cae2abe2b782a)
-             * 4. [Explainer: Partitioning :visited links history](https://github.com/explainers-by-googlers/Partitioning-visited-links-history/blob/main/README.md)
-             */
-
-            const topLevelSite = Storage.#getTopLevelSite();
+        static readPartitionKey() {
+            const topLevelSite = PartitionKey.#getTopLevelSite();
             if (topLevelSite === 'null') {
                 /*
                  * When `topLevelSite` is Opaque:
@@ -161,7 +151,7 @@
                 return null;
             }
 
-            const frameSite = Storage.#getFrameSite();
+            const frameSite = PartitionKey.#getFrameSite();
             if (frameSite === 'null') {
                 /*
                  * When `frameSite` is Opaque:
@@ -176,9 +166,7 @@
                 return null;
             }
 
-            const storage = new Storage(topLevelSite, frameSite);
-            await storage.syncChunks();
-            return storage;
+            return new PartitionKey(topLevelSite, frameSite);
         }
 
         static #getTopLevelOrigin() {
@@ -196,13 +184,13 @@
         }
 
         static #getTopLevelSite() {
-            const topLevelOrigin = Storage.#getTopLevelOrigin();
-            return Storage.#parseSiteFromOrigin(topLevelOrigin);
+            const topLevelOrigin = PartitionKey.#getTopLevelOrigin();
+            return PartitionKey.#parseSiteFromOrigin(topLevelOrigin);
         }
 
         static #getFrameSite() {
             const frameOrigin = window.location.origin;
-            return Storage.#parseSiteFromOrigin(frameOrigin);
+            return PartitionKey.#parseSiteFromOrigin(frameOrigin);
         }
 
         static #parseSiteFromOrigin(origin) {
@@ -211,7 +199,7 @@
             }
 
             const url = new URL(origin);
-            url.hostname = Storage.#getBaseDomain(origin);
+            url.hostname = PartitionKey.#getBaseDomain(origin);
             return url.toString();
         }
 
@@ -257,6 +245,37 @@
             }
 
             return result.domain;
+        }
+    }
+
+    class Storage {
+
+        // 4654 * 22 bytes = 102,388 bytes (~100 KiB)
+        static #MAX_CHUNK_ITEMS = 4654;
+
+        #keyPrefix;
+        #metaKey;
+
+        // Stores 22-char Base64 hashes
+        #archivedSet = new Set();
+        // Stores 22-char Base64 hashes
+        #activeSet = new Set();
+        #activeChunkIndex = 0;
+
+        constructor(partitionKey) {
+            // "v" is the shorthand for "visited"
+            this.#keyPrefix = `v|${partitionKey.topLevelSite}|${partitionKey.frameSite}`;
+            this.#metaKey = `${this.#keyPrefix}|meta`;
+        }
+
+        static async newInstance() {
+            const key = PartitionKey.readPartitionKey();
+            if (key === null) {
+                return null;
+            }
+            const storage = new Storage(key);
+            await storage.syncChunks();
+            return storage;
         }
 
         // Pack Set of 22-char Base64 hashes into a single concatenated string
