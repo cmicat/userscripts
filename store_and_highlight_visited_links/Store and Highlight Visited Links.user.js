@@ -3,7 +3,7 @@
 // @namespace    https://github.com/cmicat/userscripts
 // @homepageURL  https://github.com/cmicat/userscripts
 // @supportURL   https://github.com/cmicat/userscripts
-// @version      0.3.2
+// @version      0.3.3
 // @description  Store the hash of visited links in userscript manager's storage, and highlight these links in webpages. The highlighting will survive after browser history erasure, such as erasure caused by browser history retention limit. Compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
@@ -77,13 +77,7 @@
         static HASH_LEN = 22;
 
         static #cleanUrl(url) {
-            if (!url) {
-                return '';
-            }
-
-            const u = new URL(url, document.baseURI);
-
-            return (u.origin + u.pathname).replace(/\/$/, '') + u.search;
+            return new URL(url, document.baseURI).toString();
         }
 
         // Convert 32-char hex MurmurHash3 output (16 bytes) into 22-char unpadded Base64
@@ -98,7 +92,6 @@
         // Synchronously compute 22-char Base64 MurmurHash3 for a URL
         static hash(url) {
             const cleaned = UrlHasher.#cleanUrl(url);
-            if (!cleaned) return '';
             const hex = murmurHash3.x86.hash128(cleaned);
             return UrlHasher.#hex128ToBase64(hex);
         }
@@ -137,6 +130,7 @@
              * 1. [Making :visited more private](https://developer.chrome.com/blog/visited-links)
              * 2. [components/visitedlink/common/visitedlink_common.h](https://source.chromium.org/chromium/chromium/src/+/main:components/visitedlink/common/visitedlink_common.h;l=214-223;drc=8a0332eb5414b0ec15fc5d5dbf0cae2abe2b782a)
              * 3. [components/visitedlink/common/visitedlink_common.cc](https://source.chromium.org/chromium/chromium/src/+/main:components/visitedlink/common/visitedlink_common.cc;l=135-163;drc=8a0332eb5414b0ec15fc5d5dbf0cae2abe2b782a)
+             * 4. [Explainer: Partitioning :visited links history](https://github.com/explainers-by-googlers/Partitioning-visited-links-history/blob/main/README.md)
              */
 
             const topLevelSite = Storage.#getTopLevelSite();
@@ -214,17 +208,13 @@
          * 2. IP addresses: IPv4 & IPv6
          * 3. English domain names
          * 4. Internationalized domain names
+         *
+         * When input is a domain name, such as case 3 and case 4, the output is called
+         * [Registrable domain (eTLD+1)]{@link https://developer.mozilla.org/en-US/docs/Glossary/Registrable_domain}
          */
-        static #getBaseDomain(hostname) {
-            const host = hostname.toLowerCase();
-
-            // localhost is not a domain. result.domain will be null.
-            if (host === "localhost") {
-                return host;
-            }
-
+        static #getBaseDomain(url) {
             const result = tldts.parse(
-                host,
+                url,
                 {
                     allowIcannDomains: true,
                     allowPrivateDomains: true,
@@ -235,14 +225,14 @@
                 }
             );
 
-            // The result.domain will be null in this case.
-            if (result.isIp) {
-                return host;
+            // IP addresses and "localhost" are not DNS domain names, "result.domain" will be null.
+            if (result.isIp || result.hostname === "localhost") {
+                return result.hostname;
             }
 
             // The domain is invalid.
             if (result.domain === null) {
-                throw new Error(`"${hostname}" has invalid domain, should not happen.`);
+                throw new Error(`"${url}" has invalid domain, should not happen.`);
             }
 
             return result.domain;
