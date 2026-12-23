@@ -42,16 +42,13 @@
      *    - Avoids legacy synchronous GM_* preloading emulation, preventing the extension
      *      from loading the entire database into every tab's memory before script startup.
      *
-     * 2. Base-Domain Partitioning (Single-Domain Scope by Design):
-     *    - Isolates storage keys per current page's base domain (e.g., "example.com", "example.com.cn"),
-     *      so each tab only reads, holds in RAM, and writes data for its own website.
-     *    - Cross-domain link lookups are intentionally omitted: links rarely repeat across unrelated
-     *      domains, single-domain scoping avoids leaking visited history across origins (matching
-     *      native browser :visited isolation), and avoids reading dozens of external storage keys
-     *      on link-heavy pages.
+     * 2. Partitioned Storage (Top-Level Site + Frame Origin):
+     *    - Isolates storage keys per <topLevelSite, frameOrigin> pair,
+     *      aligning with Chrome's :visited link partitioning model.
+     *    - Opaque origins ("null", such as sandboxed documents/iframes without allow-same-origin) are skipped.
      *
      * 3. Two-Tier Chunked Storage (100 KiB Cap per Chunk):
-     *    - Splits each domain's history into immutable archived chunks and one active chunk.
+     *    - Splits each partition's history into immutable archived chunks and one active chunk.
      *    - Archived chunks are loaded once in parallel on initial page load and cached in
      *      memory; only the active chunk (<= 100 KiB) is synced and rewritten on writes or
      *      tab focus changes.
@@ -112,7 +109,7 @@
         // 4654 * 22 bytes = 102,388 bytes (~100 KiB)
         static #MAX_CHUNK_ITEMS = 4654;
 
-        #baseDomain;
+        #keyPrefix;
         #metaKey;
 
         // Stores 22-char Base64 hashes
@@ -121,19 +118,86 @@
         #activeSet = new Set();
         #activeChunkIndex = 0;
 
-        constructor() {
-            const hostname = window.location.hostname;
-            this.#baseDomain = Storage.#getBaseDomain(hostname);
-            if (!this.#baseDomain) {
-                throw new Error(`Cannot get base domain for hostname: ${hostname}`);
-            }
-            this.#metaKey = `v_${this.#baseDomain}_meta`;
+        constructor(topLevelSite, frameOrigin) {
+            // "v" is the shorthand for "visited"
+            this.#keyPrefix = `v|${topLevelSite}|${frameOrigin}`;
+            this.#metaKey = `${this.#keyPrefix}|meta`;
         }
 
         static async newInstance() {
-            const storage = new Storage();
+            /*
+             * The partition key structure is the same as Chrome.
+             *
+             * Opaque Partition Key Cases (origin === "null"):
+             * Chrome Behavior: Never stores or highlights :visited links if either `topLevelSite` or `frameOrigin`
+             * is opaque.
+             * This script keeps the behavior the same as Chrome.
+             *
+             * References:
+             * 1. [Making :visited more private](https://developer.chrome.com/blog/visited-links)
+             * 2. [components/visitedlink/common/visitedlink_common.h](https://source.chromium.org/chromium/chromium/src/+/main:components/visitedlink/common/visitedlink_common.h;l=214-223;drc=8a0332eb5414b0ec15fc5d5dbf0cae2abe2b782a)
+             * 3. [components/visitedlink/common/visitedlink_common.cc](https://source.chromium.org/chromium/chromium/src/+/main:components/visitedlink/common/visitedlink_common.cc;l=135-163;drc=8a0332eb5414b0ec15fc5d5dbf0cae2abe2b782a)
+             */
+
+            const topLevelSite = Storage.#getTopLevelSite();
+            if (topLevelSite === 'null') {
+                /*
+                 * When `topLevelSite` is Opaque:
+                 *    a) Top-Level Document:
+                 *       - Served with HTTP header `Content-Security-Policy: sandbox` (without `allow-same-origin`).
+                 *       - Non-network URLs: `data:` URLs, `file://` URLs, or `about:blank` opened with `noopener`.
+                 *    b) Inside `<iframe>`:
+                 *       - Embedded inside an opaque top-level document (`ancestorOrigins` ends with `"null"`).
+                 *       - `<iframe sandbox>` (without `allow-same-origin`): In browser internals, `topLevelSite` stays intact,
+                 *         but browsers mask `window.location.ancestorOrigins` entries as `"null"` so it also appears opaque to JS.
+                 */
+                console.warn("topLevelSite is opaque, skip highlighting");
+                return null;
+            }
+
+            const frameOrigin = window.location.origin;
+            if (frameOrigin === 'null') {
+                /*
+                 * When `frameOrigin` is Opaque:
+                 *    a) Top-Level Document:
+                 *       - Served with HTTP header `Content-Security-Policy: sandbox` (without `allow-same-origin`).
+                 *       - Non-network URLs: `data:` URLs, `file://` URLs, or `about:blank` opened with `noopener`.
+                 *    b) Inside `<iframe>`:
+                 *       - `<iframe sandbox>` (without `allow-same-origin`), including `<iframe srcdoc sandbox>`.
+                 *       - Loaded via a `data:` URL.
+                 */
+                console.warn("frameOrigin is opaque, skip highlighting");
+                return null;
+            }
+
+            const storage = new Storage(topLevelSite, frameOrigin);
             await storage.syncChunks();
             return storage;
+        }
+
+        static #getTopLevelOrigin() {
+            if (!isInIframe) {
+                // Top level document
+                return window.location.origin;
+            }
+
+            const ancestors = window.location.ancestorOrigins;
+            if (ancestors && ancestors.length > 0) {
+                return ancestors[ancestors.length - 1];
+            }
+
+            return 'null';
+        }
+
+        static #getTopLevelSite() {
+            const topLevelOrigin = Storage.#getTopLevelOrigin();
+            if (topLevelOrigin === 'null') {
+                return 'null';
+            }
+
+            const url = new URL(topLevelOrigin);
+            url.hostname = Storage.#getBaseDomain(topLevelOrigin);
+            return url.toString();
         }
 
         /**
@@ -152,10 +216,6 @@
          * 4. Internationalized domain names
          */
         static #getBaseDomain(hostname) {
-            if (!hostname) {
-                return "";
-            }
-
             const host = hostname.toLowerCase();
 
             // localhost is not a domain. result.domain will be null.
@@ -168,7 +228,7 @@
                 {
                     allowIcannDomains: true,
                     allowPrivateDomains: true,
-                    extractHostname: false,
+                    extractHostname: true,
                     validateHostname: true,
                     detectIp: true,
                     detectSpecialUse: false,
@@ -182,7 +242,7 @@
 
             // The domain is invalid.
             if (result.domain === null) {
-                return "";
+                throw new Error(`"${hostname}" has invalid domain, should not happen.`);
             }
 
             return result.domain;
@@ -212,7 +272,7 @@
         }
 
         #getChunkKey(idx) {
-            return `v_${this.#baseDomain}_chunk_${idx}`;
+            return `${this.#keyPrefix}|chunk|${idx}`;
         }
 
         async #readChunk(idx) {
@@ -231,7 +291,7 @@
             return GM.setValue(chunkKey, serialized);
         }
 
-        // Sync ONLY the chunks for the current base domain
+        // Sync ONLY the chunks for the current <topLevelSite, frameOrigin> partition
         async syncChunks() {
             const latestIndex = await this.#readActiveIndex();
 
@@ -536,6 +596,10 @@
     }
 
     async function main() {
+        if (!storage) {
+            return;
+        }
+
         if (!isInIframe) {
             /*
             Save current page if it is not embedded in an <iframe>.
