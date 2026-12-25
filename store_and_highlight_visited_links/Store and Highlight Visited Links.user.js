@@ -3,7 +3,7 @@
 // @namespace    https://github.com/cmicat/userscripts
 // @homepageURL  https://github.com/cmicat/userscripts
 // @supportURL   https://github.com/cmicat/userscripts
-// @version      0.3.4
+// @version      0.4.0
 // @description  Store the hash of visited links in userscript manager's storage, and highlight these links in webpages. The highlighting will survive after browser history erasure, such as erasure caused by browser history retention limit. Compatible with: (1) Desktop Chrome + Tampermonkey (2) iOS Safari + Userscripts ("Userscripts" is a userscript manager)
 // @author       cmicat
 // @license      MIT
@@ -71,6 +71,8 @@
      *      not targeted, and standard link clicks are already captured via pointer listeners.
      */
 
+    const DEBUG = false;
+
     class Hasher {
 
         // 128-bit (16 bytes) encoded as unpadded Base64 = 22 chars
@@ -89,11 +91,15 @@
             return btoa(binary).slice(0, Hasher.HASH_LEN);
         }
 
+        static hashString(str) {
+            const hex = murmurHash3.x86.hash128(str);
+            return Hasher.#hex128ToBase64(hex);
+        }
+
         // Synchronously compute 22-char Base64 MurmurHash3 for a URL
         static hashUrl(url) {
             const cleaned = Hasher.#cleanUrl(url);
-            const hex = murmurHash3.x86.hash128(cleaned);
-            return Hasher.#hex128ToBase64(hex);
+            return this.hashString(cleaned);
         }
     }
 
@@ -264,7 +270,12 @@
 
         constructor(partitionKey) {
             // "v" is the shorthand for "visited"
-            this.#keyPrefix = `v|${partitionKey.topLevelSite}|${partitionKey.frameSite}`;
+            const combinedKey = `${partitionKey.topLevelSite}|${partitionKey.frameSite}`;
+            const hashKey = Hasher.hashString(combinedKey);
+            if (DEBUG) {
+                GM.setValue(`debug|${hashKey}`, combinedKey);
+            }
+            this.#keyPrefix = `v|${hashKey}`;
             this.#metaKey = `${this.#keyPrefix}|meta`;
         }
 
@@ -292,6 +303,8 @@
         }
 
         async #readActiveIndex() {
+            // Do not write meta entry for the first chunk, so we can save some additional space
+            // when a site only has one chunk.
             const metaRaw = await GM.getValue(this.#metaKey, '{"activeIndex":0}');
             return JSON.parse(metaRaw).activeIndex || 0;
         }
@@ -307,6 +320,7 @@
 
         async #readChunk(idx) {
             const chunkKey = this.#getChunkKey(idx);
+            // A visited site might have no visited link. In this case, do not store the default value to save space.
             const packed = await GM.getValue(chunkKey, '');
 
             const set = new Set();
@@ -352,7 +366,7 @@
             }
 
             const hash = Hasher.hashUrl(url);
-            if (!hash || this.isHashVisited(hash)) return;
+            if (this.isHashVisited(hash)) return;
 
             await this.syncChunks();
             if (this.isHashVisited(hash)) return;
