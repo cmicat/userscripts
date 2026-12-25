@@ -71,7 +71,7 @@
      *      not targeted, and standard link clicks are already captured via pointer listeners.
      */
 
-    class UrlHasher {
+    class Hasher {
 
         // 128-bit (16 bytes) encoded as unpadded Base64 = 22 chars
         static HASH_LEN = 22;
@@ -86,14 +86,14 @@
             for (let i = 0; i < 32; i += 2) {
                 binary += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
             }
-            return btoa(binary).slice(0, UrlHasher.HASH_LEN);
+            return btoa(binary).slice(0, Hasher.HASH_LEN);
         }
 
         // Synchronously compute 22-char Base64 MurmurHash3 for a URL
-        static hash(url) {
-            const cleaned = UrlHasher.#cleanUrl(url);
+        static hashUrl(url) {
+            const cleaned = Hasher.#cleanUrl(url);
             const hex = murmurHash3.x86.hash128(cleaned);
-            return UrlHasher.#hex128ToBase64(hex);
+            return Hasher.#hex128ToBase64(hex);
         }
     }
 
@@ -286,8 +286,8 @@
         // Unpack concatenated 22-char Base64 string into a target Set
         static #unpackHashes(packedStr, targetSet) {
             if (!packedStr || typeof packedStr !== 'string') return;
-            for (let i = 0; i + UrlHasher.HASH_LEN <= packedStr.length; i += UrlHasher.HASH_LEN) {
-                targetSet.add(packedStr.slice(i, i + UrlHasher.HASH_LEN));
+            for (let i = 0; i + Hasher.HASH_LEN <= packedStr.length; i += Hasher.HASH_LEN) {
+                targetSet.add(packedStr.slice(i, i + Hasher.HASH_LEN));
             }
         }
 
@@ -351,7 +351,7 @@
                 return;
             }
 
-            const hash = UrlHasher.hash(url);
+            const hash = Hasher.hashUrl(url);
             if (!hash || this.isHashVisited(hash)) return;
 
             await this.syncChunks();
@@ -453,7 +453,7 @@
                 return;
             }
 
-            const hash = UrlHasher.hash(currentHref);
+            const hash = Hasher.hashUrl(currentHref);
             const existing = this.#highlighted.get(a);
 
             // Skip if this exact <a> element was already highlighted and its href has not changed
